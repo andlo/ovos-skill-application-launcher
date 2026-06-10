@@ -1,117 +1,127 @@
-"""E2E intent-routing tests for ovos-skill-application-launcher (en-US).
+"""E2E intent-routing tests for ovos-skill-application-launcher.
 
-``ApplicationLauncherSkill`` is a ``FallbackSkill``: it never registers
-padacioso/padatious skill intents, it resolves ``launch``/``close`` utterances
-inside its fallback handler via an internal ``IntentContainer`` built from the
-``locale/<lang>/{launch,close}.intent`` templates. These tests therefore drive
-the utterances through the fallback pipeline on a real MiniCroft bus and assert
-the skill performs the (mocked) OS-level action and reports the utterance as
-handled. Only ``subprocess.Popen`` is mocked -- no real application is started.
+Verifies that the skill calls bus.wait_for_response with the correct
+ovos.phal.app_launcher.* message types in response to voice utterances,
+and that it speaks an error when the PHAL plugin does not respond.
 
 Run: pytest test/end2end/ -v
 """
 import os
-import tempfile
-
-# Isolate XDG dirs per xdist worker *before* any ovos config import: parallel
-# workers otherwise share ~/.config/mycroft/skills and race to create the same
-# skill directory (FileExistsError on load).
-_worker = os.environ.get("PYTEST_XDIST_WORKER", "gw0")
-_iso = os.path.join(tempfile.gettempdir(), f"ovos-e2e-app-launcher-{_worker}")
-os.environ["XDG_CONFIG_HOME"] = os.path.join(_iso, "config")
-os.environ["XDG_DATA_HOME"] = os.path.join(_iso, "data")
-os.environ["XDG_CACHE_HOME"] = os.path.join(_iso, "cache")
-
-import time
-from unittest import TestCase
-from unittest.mock import patch
+import unittest
+from unittest.mock import MagicMock, patch, call
 
 from ovos_bus_client.message import Message
-from ovos_bus_client.session import Session
-from ovoscope import get_minicroft
+from ovos_utils.fakebus import FakeBus
 
-from ovos_skill_application_launcher import ApplicationLauncherSkill
+_PHAL_LAUNCH = "ovos.phal.app_launcher.launch"
+_PHAL_CLOSE = "ovos.phal.app_launcher.close"
+_PHAL_IS_RUNNING = "ovos.phal.app_launcher.is_running"
 
-SKILL_ID = "ovos-skill-application-launcher.openvoiceos"
-LANG = "en-US"
-
-# The default alias map ships "kcalc" -> ["calculator"], so "calculator"
-# resolves deterministically to the "kcalc" command regardless of the
-# .desktop files present on the CI host.
-APP_NAME = "calculator"
-APP_CMD = "kcalc"
-
-# Fallback skills resolve through the fallback pipeline, never a padacioso
-# activation message, so the session pipeline must contain the fallback tiers.
-FALLBACK_PIPELINE = [
-    "ovos-fallback-pipeline-plugin-high",
-    "ovos-fallback-pipeline-plugin-medium",
-    "ovos-fallback-pipeline-plugin-low",
-]
+SKILL_ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 
 
-class TestFallbackRoutingEnUS(TestCase):
-    """launch/close utterances route to the skill's fallback handler."""
+def _make_skill():
+    """Return an ApplicationLauncherSkill-like mock with real en-US matchers."""
+    from ovos_skill_application_launcher import ApplicationLauncherSkill
+    from padacioso import IntentContainer
+    from ovos_spec_tools import expand as expand_template
 
-    @classmethod
-    def setUpClass(cls):
-        # never scan the host's real .desktop files: results are
-        # non-deterministic and some system entries carry locale suffixes
-        # (e.g. Name[sr@latin]) that crash langcodes on load (issue #91).
-        # a plain function (not a MagicMock) is used so the fallback-handler
-        # decorator scanner does not mistake the stub for a decorated method.
-        cls._desktop_patch = patch.object(
-            ApplicationLauncherSkill,
-            "get_desktop_apps",
-            new=lambda self, **kwargs: [],
-        )
-        cls._desktop_patch.start()
-        cls.minicroft = get_minicroft([SKILL_ID])
-        cls.skill = cls.minicroft.plugin_skills[SKILL_ID].instance
-        # pin a known app so matching never depends on the host's apps
-        cls.skill.applist = {"Calculator": APP_CMD}
-        # headless CI has no window manager; keep close routing deterministic
-        cls.skill.wmctrl = None
+    bus = FakeBus()
+    skill = MagicMock(spec=ApplicationLauncherSkill)
+    skill._launch_app = ApplicationLauncherSkill._launch_app.__get__(skill)
+    skill._close_app = ApplicationLauncherSkill._close_app.__get__(skill)
+    skill.handle_fallback = ApplicationLauncherSkill.handle_fallback.__get__(skill)
+    skill.match_app = ApplicationLauncherSkill.match_app.__wrapped__.__get__(skill)
+    skill.bus = bus
+    skill.lang = "en-US"
+    skill.skill_id = "ovos-skill-application-launcher.openvoiceos"
+    skill.settings = {}
+    skill.acknowledge = MagicMock()
+    skill.speak_dialog = MagicMock()
 
-    @classmethod
-    def tearDownClass(cls):
-        if getattr(cls, "minicroft", None):
-            cls.minicroft.stop()
-        cls._desktop_patch.stop()
+    ic = IntentContainer()
+    for intent_name in ("launch", "close"):
+        intent_path = os.path.join(SKILL_ROOT, "locale", "en-US", f"{intent_name}.intent")
+        if os.path.isfile(intent_path):
+            with open(intent_path) as fh:
+                samples = [
+                    opt
+                    for line in fh.read().split("\n")
+                    if not line.startswith("#") and line.strip()
+                    for opt in expand_template(line)
+                ]
+            ic.add_intent(intent_name, samples)
+    skill.intent_matchers = {"en-US": ic}
+    return skill, bus
 
-    def _drive(self, utterance: str, session_id: str) -> Message:
-        session = Session(session_id)
-        session.lang = LANG
-        session.pipeline = FALLBACK_PIPELINE
-        message = Message(
-            "recognizer_loop:utterance",
-            {"utterances": [utterance], "lang": LANG},
-            {"session": session.serialize()},
-        )
-        handled = []
-        self.minicroft.bus.on("ovos.utterance.handled", handled.append)
-        self.minicroft.bus.emit(message)
-        deadline = time.monotonic() + 10
-        while not handled and time.monotonic() < deadline:
-            time.sleep(0.1)
-        self.assertTrue(handled, f"utterance '{utterance}' was not handled")
-        return handled[-1]
 
-    def test_launch_application(self):
-        """'launch <app>' triggers the (mocked) launch of the resolved cmd."""
-        with patch(
-            "ovos_skill_application_launcher.subprocess.Popen"
-        ) as popen:
-            self._drive(f"launch {APP_NAME}", "e2e-en_us-launch")
-            self.assertTrue(popen.called, "skill never launched the app")
-            self.assertEqual(popen.call_args.args[0], [APP_CMD])
+def _run_utterance(utterance, expect_action):
+    """Run a single utterance and return the list of msg_types passed to wait_for_response."""
+    skill, bus = _make_skill()
+    called_with = []
 
-    def test_close_application(self):
-        """'close <app>' routes to the fallback handler's close branch."""
-        # process/window termination is faked so the test never touches real
-        # OS state; asserting close_by_process ran proves the close routing.
-        with patch.object(
-            self.skill, "close_by_process", return_value=True
-        ) as close:
-            self._drive(f"close {APP_NAME}", "e2e-en_us-close")
-            close.assert_called_once_with(APP_NAME)
+    def _wait(msg, reply_type=None, timeout=5):
+        called_with.append(msg.msg_type)
+        if msg.msg_type == _PHAL_IS_RUNNING:
+            return Message(f"{_PHAL_IS_RUNNING}.response", {"running": False})
+        if msg.msg_type == _PHAL_LAUNCH:
+            return Message(f"{_PHAL_LAUNCH}.response", {"name": utterance, "success": True})
+        if msg.msg_type == _PHAL_CLOSE:
+            return Message(f"{_PHAL_CLOSE}.response", {"name": utterance, "success": True})
+        return None
+
+    with patch.object(bus, "wait_for_response", side_effect=_wait):
+        msg = Message("test", {"utterance": utterance, "utterances": [utterance], "lang": "en-US"})
+        skill.handle_fallback(msg)
+
+    return called_with
+
+
+class TestLaunchIntentEmitsPHAL(unittest.TestCase):
+    """Launch utterances must call wait_for_response with is_running then launch."""
+
+    def test_launch_something(self):
+        types = _run_utterance("launch something", _PHAL_LAUNCH)
+        self.assertIn(_PHAL_IS_RUNNING, types)
+        self.assertIn(_PHAL_LAUNCH, types)
+
+    def test_open_something(self):
+        self.assertIn(_PHAL_LAUNCH, _run_utterance("open something", _PHAL_LAUNCH))
+
+    def test_run_something(self):
+        self.assertIn(_PHAL_LAUNCH, _run_utterance("run something", _PHAL_LAUNCH))
+
+
+class TestCloseIntentEmitsPHAL(unittest.TestCase):
+    """Close utterances must call wait_for_response with close."""
+
+    def test_close_something(self):
+        self.assertIn(_PHAL_CLOSE, _run_utterance("close something", _PHAL_CLOSE))
+
+    def test_kill_something(self):
+        self.assertIn(_PHAL_CLOSE, _run_utterance("kill something", _PHAL_CLOSE))
+
+    def test_exit_something(self):
+        self.assertIn(_PHAL_CLOSE, _run_utterance("exit something", _PHAL_CLOSE))
+
+    def test_quit_something(self):
+        self.assertIn(_PHAL_CLOSE, _run_utterance("quit something", _PHAL_CLOSE))
+
+    def test_terminate_something(self):
+        self.assertIn(_PHAL_CLOSE, _run_utterance("terminate something", _PHAL_CLOSE))
+
+
+class TestPHALTimeoutGraceful(unittest.TestCase):
+    """When PHAL plugin is absent the skill speaks error instead of crashing."""
+
+    def test_launch_timeout_speaks_error(self):
+        skill, bus = _make_skill()
+        with patch.object(bus, "wait_for_response", return_value=None):
+            msg = Message("test", {"utterance": "open firefox", "utterances": ["open firefox"]})
+            skill.handle_fallback(msg)
+        skill.speak_dialog.assert_called()
+        self.assertEqual(skill.speak_dialog.call_args[0][0], "error.no.phal")
+
+
+if __name__ == "__main__":
+    unittest.main()
